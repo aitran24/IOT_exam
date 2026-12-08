@@ -317,6 +317,10 @@ class PairingCodeResponse(BaseModel):
     expires_at: str
     ttl_s: int
 
+class DeviceDirectPayBody(BaseModel):
+    sessions: int = Field(1, strict=True, ge=1, le=10)
+
+
 class DeviceVerifyBody(BaseModel):
     wallet_code: str
 

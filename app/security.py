@@ -35,9 +35,20 @@ def gen_ulid(prefix: str = "") -> str:
     """Generate prefixed ULID string (e.g., usr_01J9..., ses_01J9...)."""
     return f"{prefix}{ulid.ULID()}"
 
+WALLET_CODE_LENGTH = 4
+
 def gen_code(length: int = 8) -> str:
     """Generate cryptographically secure string from the 31-character alphabet."""
     return "".join(secrets.choice(ALPHABET_31) for _ in range(length))
+
+def gen_unique_wallet_code(db, length: int = WALLET_CODE_LENGTH) -> str:
+    """Generate a unique wallet code (default 4 chars) not currently used in wallets table."""
+    from app.models import Wallet
+    for _ in range(100):
+        code = gen_code(length)
+        if not db.query(Wallet.id).filter(Wallet.code == code).first():
+            return code
+    raise RuntimeError("Không thể tạo mã ví duy nhất")
 
 def encrypt_bytes(data: bytes) -> bytes:
     """Encrypt raw bytes using AES-256-GCM (12-byte nonce prepended)."""

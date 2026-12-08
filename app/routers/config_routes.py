@@ -1,14 +1,15 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
-from app.database import get_db, get_setting_int, get_setting_str
+from app.database import default_session_price, get_db, get_setting_int
 from app.schemas import ConfigResponse, ConfigTopup, ConfigPairing, ConfigAuth
 from app.config import settings
 
 router = APIRouter(prefix="/api/v1", tags=["Config"])
 
 @router.get("/config", response_model=ConfigResponse)
-def get_public_config(db: Session = Depends(get_db)):
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+def get_public_config(response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    price = default_session_price(db)
     max_sess = get_setting_int(db, "max_sessions_per_pairing", settings.DEFAULT_MAX_SESSIONS_PER_PAIRING)
     topup_min = get_setting_int(db, "topup_min_vnd", settings.DEFAULT_TOPUP_MIN_VND)
     topup_max = get_setting_int(db, "topup_max_vnd", settings.DEFAULT_TOPUP_MAX_VND)

@@ -1,15 +1,16 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import APIRouter, Depends, Header, Query, Request, status
+from fastapi import APIRouter, Depends, Header, Query, Request, Response, status
 from sqlalchemy.orm import Session
-from app.database import get_db, get_setting_int
+from app.database import default_session_price, get_db, get_setting_int
 from app.config import settings
+from app.config_polling import wait_for_change
 from app.models import User, Wallet, PaymentIntent, Ledger
 from app.schemas import (
     WalletResponse, TransactionsResponse, TransactionItem,
     TopupCreateBody, TopupResponse, TopupStatusResponse, PaymentDetails
 )
-from app.security import gen_ulid, gen_code
+from app.security import gen_ulid, gen_code, gen_unique_wallet_code
 from app.vietqr import build_vietqr_payload, generate_qr_data_url
 from app.deps import raise_api_error, get_current_user
 from app.idempotency import check_or_save_idempotency
@@ -17,18 +18,24 @@ from app.idempotency import check_or_save_idempotency
 router = APIRouter(prefix="/api/v1", tags=["Wallets & Topups"])
 
 @router.get("/wallet", response_model=WalletResponse)
-def get_user_wallet(
+async def get_user_wallet(
+    request: Request,
+    response: Response,
+    since_price_vnd: int | None = Query(None, ge=1),
+    wait: int = Query(0, ge=0, le=25),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    wallet = db.query(Wallet).filter(Wallet.user_id == current_user.id).first()
+    user_id = current_user.id
+    await wait_for_change(request, db, since_price_vnd, wait, lambda: default_session_price(db))
+    wallet = db.query(Wallet).filter(Wallet.user_id == user_id).first()
     if not wallet:
         # Create wallet if missing
         wallet = Wallet(
             id=gen_ulid("wal_"),
             kind="user",
-            code=gen_code(8),
-            user_id=current_user.id,
+            code=gen_unique_wallet_code(db),
+            user_id=user_id,
             balance_vnd=0,
             held_vnd=0,
             status="active"
@@ -37,18 +44,19 @@ def get_user_wallet(
         db.commit()
         db.refresh(wallet)
     elif not wallet.code:
-        wallet.code = gen_code(8)
+        wallet.code = gen_unique_wallet_code(db)
         db.commit()
         db.refresh(wallet)
         
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    price = default_session_price(db)
     available = wallet.balance_vnd - wallet.held_vnd
     sessions_avail = available // price if price > 0 else 0
     leftover = available % price if price > 0 else 0
     
-    # Return 8-character code for display on mobile app
+    # Return 4-character code for display on mobile app
     display_code = wallet.code or wallet.id
     
+    response.headers["Cache-Control"] = "no-store"
     return WalletResponse(
         wallet_id=display_code,
         wallet_code=display_code,
@@ -123,7 +131,7 @@ def create_topup(
             message="Bạn cần đồng ý điều khoản trước khi sử dụng ví và nạp tiền"
         )
         
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    price = default_session_price(db)
     min_vnd = get_setting_int(db, "topup_min_vnd", settings.DEFAULT_TOPUP_MIN_VND)
     max_vnd = get_setting_int(db, "topup_max_vnd", settings.DEFAULT_TOPUP_MAX_VND)
     
@@ -151,7 +159,12 @@ def create_topup(
     def _execute():
         wallet = db.query(Wallet).filter(Wallet.user_id == current_user.id).first()
         if not wallet:
-            wallet = Wallet(id=gen_ulid("wal_"), kind="user", user_id=current_user.id)
+            wallet = Wallet(
+                id=gen_ulid("wal_"),
+                kind="user",
+                code=gen_unique_wallet_code(db),
+                user_id=current_user.id
+            )
             db.add(wallet)
             db.flush()
             
@@ -241,7 +254,7 @@ def get_topup_status(
         db.commit()
         
     wallet = intent.wallet
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    price = default_session_price(db)
     avail = wallet.balance_vnd - wallet.held_vnd
     
     return {

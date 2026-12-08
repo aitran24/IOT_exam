@@ -135,7 +135,8 @@ from app.routers import (
     sepay_routes,
     guest_routes,
     media_routes,
-    admin_routes
+    admin_routes,
+    device_config_routes,
 )
 
 app.include_router(config_routes.router)
@@ -150,6 +151,7 @@ app.include_router(sepay_routes.router)
 app.include_router(media_routes.router)
 app.include_router(guest_routes.router)
 app.include_router(admin_routes.router)
+app.include_router(device_config_routes.router)
 
 @app.get("/")
 def root_redirect():

@@ -3,7 +3,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Header, status
 from sqlalchemy.orm import Session
 from sqlalchemy import or_
-from app.database import get_db, get_setting_int
+from app.database import default_session_price, get_db, get_setting_int
 from app.config import settings
 from app.models import User, Wallet, Device, PairingCode, Pairing, PaymentIntent
 from app.schemas import (
@@ -95,7 +95,7 @@ def claim_pairing(
         device = db.query(Device).filter(Device.id == p_code.device_id).first()
         wallet = db.query(Wallet).filter(Wallet.user_id == current_user.id).first()
         avail = (wallet.balance_vnd - wallet.held_vnd) if wallet else 0
-        price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+        price = default_session_price(db)
         max_sess = get_setting_int(db, "max_sessions_per_pairing", settings.DEFAULT_MAX_SESSIONS_PER_PAIRING)
         
         resp_data = {
@@ -156,11 +156,12 @@ def set_pairing_plan(
             )
             
         wallet = db.query(Wallet).filter(Wallet.user_id == current_user.id).first()
-        price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+        price = default_session_price(db)
         total_vnd = req.sessions * price
         avail_vnd = (wallet.balance_vnd - wallet.held_vnd) if wallet else 0
         
         pairing.planned_sessions = req.sessions
+        pairing.unit_price_vnd = price
         
         if avail_vnd >= total_vnd:
             pairing.status = "ready"

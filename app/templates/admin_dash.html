@@ -108,6 +108,7 @@
             box-shadow: 0 20px 40px rgba(0, 0, 0, 0.1);
         }
     </style>
+    <link rel="stylesheet" href="/static/admin_photobooth.css">
 </head>
 
 <body>
@@ -151,6 +152,12 @@
                     <i class="bi bi-images me-1"></i>Kho Ảnh
                 </button>
             </li>
+            <li class="nav-item">
+                <button class="nav-link" id="pills-devices-tab" data-bs-toggle="pill" data-bs-target="#tab-devices"
+                    type="button" onclick="loadDevices()">
+                    <i class="bi bi-pc-display me-1"></i>Máy photobooth
+                </button>
+            </li>
             <!-- <li class="nav-item">
                 <button class="nav-link" id="pills-settings-tab" data-bs-toggle="pill" data-bs-target="#tab-settings"
                     type="button" onclick="loadSettings()">
@@ -177,7 +184,7 @@
                         <button class="btn btn-sm btn-outline-secondary" onclick="loadStats(); loadTransactions();">
                             <i class="bi bi-arrow-clockwise me-1"></i>Làm mới
                         </button>
-                        <a href="/api/v1/admin/export/csv" class="btn btn-sm btn-success" id="export-csv-btn">
+                        <a href="/api/v1/admin/export/csv" class="btn btn-sm btn-success" id="export-csv-btn" onclick="exportCsv(event)">
                             <i class="bi bi-file-earmark-spreadsheet me-1"></i>Xuất CSV
                         </a>
                     </div>
@@ -274,6 +281,16 @@
                 </div>
             </div>
 
+
+            <div class="tab-pane fade" id="tab-devices" role="tabpanel" aria-labelledby="pills-devices-tab">
+                <header class="booth-banner mb-4 d-flex flex-wrap align-items-center justify-content-between gap-3">
+                    <h2 class="h3 fw-bold mb-0"><i class="bi bi-pc-display me-2" aria-hidden="true"></i> Máy photobooth</h2>
+                    <button type="button" class="btn btn-outline-light" onclick="loadDevices()">
+                        <i class="bi bi-arrow-clockwise me-1" aria-hidden="true"></i> Làm mới
+                    </button>
+                </header>
+                <div class="row g-3" id="device-cards-container" aria-live="polite"></div>
+            </div>
 
             <!-- 3. APP USERS -->
             <div class="tab-pane fade" id="tab-users" role="tabpanel">
@@ -472,16 +489,63 @@
             document.getElementById("admin-role-display").innerText = adminRole.toUpperCase();
             if (adminRole !== "owner") {
                 document.getElementById("export-csv-btn").style.display = "none";
-                document.getElementById("pills-settings-tab").style.display = "none";
+                document.getElementById("pills-settings-tab")?.classList.add("d-none");
+            }
+            if (window.location.hash === "#tab-devices") {
+                bootstrap.Tab.getOrCreateInstance(document.getElementById("pills-devices-tab")).show();
+                loadDevices();
             }
             loadStats();
             loadTransactions();
         });
 
-        async function logoutAdmin() {
-            await fetch("/api/v1/admin/logout", { method: "POST" });
+        function redirectToLogin(expired = true) {
             sessionStorage.clear();
-            window.location.href = "/admin/login";
+            window.location.replace(expired ? "/admin/login?expired=1" : "/admin/login");
+        }
+
+        async function adminFetch(url, options = {}) {
+            const res = await fetch(url, options);
+            if (res.status === 401) {
+                redirectToLogin(true);
+                return new Promise(() => {});
+            }
+            return res;
+        }
+
+        async function exportCsv(e) {
+            e.preventDefault();
+            try {
+                const res = await adminFetch("/api/v1/admin/export/csv");
+                if (!res.ok) return;
+                const blob = await res.blob();
+                const disposition = res.headers.get("content-disposition") || "";
+                const match = disposition.match(/filename=([^;]+)/i);
+                const filename = match ? match[1].replace(/["']/g, "") : "photobooth_ledger.csv";
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url;
+                a.download = filename;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                URL.revokeObjectURL(url);
+            } catch (err) {
+                console.error("exportCsv:", err);
+            }
+        }
+
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+                loadStats();
+            }
+        });
+
+        async function logoutAdmin() {
+            try {
+                await fetch("/api/v1/admin/logout", { method: "POST" });
+            } catch (_) {}
+            redirectToLogin(false);
         }
 
         function switchTab(tabId) {
@@ -493,8 +557,8 @@
 
         async function loadStats() {
             try {
-                const res = await fetch("/api/v1/admin/stats");
-                if (res.status === 401) { window.location.href = "/admin/login"; return; }
+                const res = await adminFetch("/api/v1/admin/stats");
+                if (!res.ok) return;
                 const data = await res.json();
 
                 if (data.role) {
@@ -564,7 +628,7 @@
             const currentRole = sessionStorage.getItem("admin_role") || adminRole;
             if (currentRole !== "owner") return;
             try {
-                const res = await fetch("/api/v1/admin/transactions?limit=60");
+                const res = await adminFetch("/api/v1/admin/transactions?limit=60");
                 if (!res.ok) return;
                 const data = await res.json();
                 const tbody = document.getElementById("transactions-table-body");
@@ -598,79 +662,93 @@
         }
 
         async function loadDevices() {
+            const container = document.getElementById("device-cards-container");
+            container.innerHTML = '<div class="col-12 booth-muted">Đang tải danh sách máy…</div>';
+            const encodeText = (value) => {
+                const span = document.createElement("span");
+                span.textContent = value;
+                return span.innerHTML;
+            };
             try {
-                const res = await fetch("/api/v1/admin/devices");
+                const res = await adminFetch("/api/v1/admin/devices");
+                if (!res.ok) throw new Error("Không tải được danh sách máy");
                 const data = await res.json();
-                const container = document.getElementById("device-cards-container");
                 if (!data.devices || data.devices.length === 0) {
                     container.innerHTML = `<div class="col-12 text-center text-secondary py-4">Chưa có máy photobooth nào kết nối</div>`;
                     return;
                 }
                 container.innerHTML = data.devices.map(d => `
-                    <div class="col-md-6 col-lg-4">
-                        <div class="admin-card p-4">
-                            <div class="d-flex justify-content-between align-items-center mb-2">
-                                <h6 class="fw-bold mb-0">${d.name}</h6>
+                    <div class="col-md-6 col-xl-4">
+                        <article class="booth-card h-100">
+                            <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
+                                <div class="d-flex align-items-center gap-2">
+                                    <i class="booth-icon bi bi-camera2" aria-hidden="true"></i>
+                                    <div class="text-break">
+                                        <h3 class="h6 fw-bold mb-1">${encodeText(d.name)}</h3>
+                                        <code class="small booth-muted">${encodeText(d.id)}</code>
+                                    </div>
+                                </div>
                                 <span class="badge ${d.is_online ? 'badge-online' : 'badge-offline'} px-2 py-1">
-                                    <i class="bi bi-circle-fill me-1 small"></i>${d.is_online ? 'ONLINE' : 'OFFLINE'}
+                                    <i class="bi bi-circle-fill me-1 small" aria-hidden="true"></i>${d.is_online ? 'Trực tuyến' : 'Ngoại tuyến'}
                                 </span>
                             </div>
-                            <div class="small text-secondary mb-3">ID: <code class="text-info">${d.id}</code></div>
-                            
-                            <div class="p-3 bg-light border border-slate-200 rounded mb-3 small">
-                                <div class="d-flex justify-content-between mb-1">
-                                    <span class="text-secondary">Nhiệt độ CPU:</span>
-                                    <span class="fw-bold ${d.cpu_temp > 70 ? 'text-danger' : 'text-success'}">${d.cpu_temp ? d.cpu_temp + '°C' : 'N/A'}</span>
+                            <dl class="booth-telemetry px-3 py-2 mb-3 small">
+                                <div>
+                                    <dt>Nhiệt độ CPU</dt>
+                                    <dd class="${d.cpu_temp > 70 ? 'text-danger' : ''}">${d.cpu_temp == null ? 'Chưa có dữ liệu' : d.cpu_temp + '°C'}</dd>
                                 </div>
-                                <div class="d-flex justify-content-between mb-1">
-                                    <span class="text-secondary">Dung lượng ổ trống:</span>
-                                    <span>${d.disk_free_mb ? (d.disk_free_mb / 1024).toFixed(1) + ' GB' : 'N/A'}</span>
+                                <div>
+                                    <dt>Ổ đĩa trống</dt>
+                                    <dd>${d.disk_free_mb == null ? 'Chưa có dữ liệu' : (d.disk_free_mb / 1024).toFixed(1) + ' GB'}</dd>
                                 </div>
-                                <div class="d-flex justify-content-between mb-1">
-                                    <span class="text-secondary">Camera:</span>
-                                    <span class="${d.camera_ok ? 'text-success' : 'text-danger'}">${d.camera_ok ? 'Hoạt động tốt' : 'Lỗi/Không thấy'}</span>
+                                <div>
+                                    <dt>Camera</dt>
+                                    <dd class="${d.camera_ok === null ? '' : d.camera_ok ? 'text-success' : 'text-danger'}">${d.camera_ok === null ? 'Chưa có dữ liệu' : d.camera_ok ? 'Hoạt động' : 'Lỗi'}</dd>
                                 </div>
-                                <div class="d-flex justify-content-between">
-                                    <span class="text-secondary">Chế độ máy:</span>
-                                    <span class="badge ${d.mode === 'online' ? 'bg-success' : 'bg-warning'}">${d.mode}</span>
+                                <div>
+                                    <dt>Chế độ máy</dt>
+                                    <dd>${d.mode === 'online' ? 'Hoạt động' : d.mode === 'maintenance' ? 'Bảo trì' : encodeText(d.mode)}</dd>
                                 </div>
-                            </div>
-
-                            <div class="d-flex gap-2">
-                                <button class="btn btn-sm ${d.mode === 'online' ? 'btn-outline-warning' : 'btn-outline-success'} flex-fill" onclick="toggleDeviceMode('${d.id}', '${d.mode === 'online' ? 'maintenance' : 'online'}')">
+                            </dl>
+                            ${data.can_edit_display ? `<a class="btn btn-booth w-100 mb-2"
+                                href="/admin/devices/${encodeURIComponent(d.id)}/display">
+                                <i class="bi bi-sliders me-1" aria-hidden="true"></i> Chỉnh giao diện Pi</a>` : ""}
+                            <div class="d-flex flex-wrap gap-2">
+                                <button class="btn btn-sm ${d.mode === 'online' ? 'btn-outline-warning' : 'btn-outline-success'} flex-fill" data-device-id="${encodeURIComponent(d.id)}" onclick="toggleDeviceMode(decodeURIComponent(this.dataset.deviceId), '${d.mode === 'online' ? 'maintenance' : 'online'}')">
                                     <i class="bi bi-power me-1"></i>${d.mode === 'online' ? 'Khóa bảo trì' : 'Mở hoạt động'}
                                 </button>
-                                <button class="btn btn-sm btn-outline-danger flex-fill" onclick="sendDeviceCommand('${d.id}', 'restart_app')">
+                                <button class="btn btn-sm btn-outline-danger flex-fill" data-device-id="${encodeURIComponent(d.id)}" onclick="sendDeviceCommand(decodeURIComponent(this.dataset.deviceId), 'restart_app')">
                                     <i class="bi bi-arrow-repeat me-1"></i>Khởi động lại App
                                 </button>
                             </div>
-                        </div>
+                        </article>
                     </div>
                 `).join("");
             } catch (err) {
-                console.error(err);
+                container.textContent = "Không tải được danh sách máy.";
             }
         }
 
         async function toggleDeviceMode(devId, newMode) {
             if (!confirm(`Xác nhận chuyển máy ${devId} sang trạng thái: ${newMode}?`)) return;
-            await fetch(`/api/v1/admin/devices/${devId}/mode?mode=${newMode}`, { method: "POST" });
-            loadDevices();
+            const res = await adminFetch(`/api/v1/admin/devices/${encodeURIComponent(devId)}/mode?mode=${newMode}`, { method: "POST" });
+            if (res.ok) loadDevices();
         }
 
         async function sendDeviceCommand(devId, cmdType) {
             if (!confirm(`Xác nhận gửi lệnh ${cmdType} tới máy ${devId}?`)) return;
-            await fetch(`/api/v1/admin/devices/${devId}/commands`, {
+            const res = await adminFetch(`/api/v1/admin/devices/${encodeURIComponent(devId)}/commands`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ device_id: devId, command_type: cmdType })
             });
-            alert("Đã đẩy lệnh vào hàng đợi gửi xuống máy!");
+            if (res.ok) alert("Đã đẩy lệnh vào hàng đợi gửi xuống máy!");
         }
 
         async function loadUsers() {
             const q = document.getElementById("user-search-input").value.trim();
-            const res = await fetch(`/api/v1/admin/users?query=${encodeURIComponent(q)}`);
+            const res = await adminFetch(`/api/v1/admin/users?query=${encodeURIComponent(q)}`);
+            if (!res.ok) return;
             const data = await res.json();
             const tbody = document.getElementById("users-table-body");
             if (!data.users || data.users.length === 0) {
@@ -712,7 +790,7 @@
                 alert("Vui lòng nhập đầy đủ số tiền và lý do!");
                 return;
             }
-            const res = await fetch(`/api/v1/admin/users/${uid}/adjust`, {
+            const res = await adminFetch(`/api/v1/admin/users/${uid}/adjust`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ delta_vnd: delta, reason: reason })
@@ -729,14 +807,15 @@
 
         async function toggleUserStatus(userId, newStatus) {
             if (!confirm(`Xác nhận đổi trạng thái user ${userId} thành ${newStatus}?`)) return;
-            await fetch(`/api/v1/admin/users/${userId}/status?status_val=${newStatus}`, { method: "POST" });
-            loadUsers();
+            const res = await adminFetch(`/api/v1/admin/users/${userId}/status?status_val=${newStatus}`, { method: "POST" });
+            if (res.ok) loadUsers();
         }
 
         async function loadSessions() {
             const tbody = document.getElementById("sessions-table-body");
             try {
-                const res = await fetch("/api/v1/admin/sessions?limit=60");
+                const res = await adminFetch("/api/v1/admin/sessions?limit=60");
+                if (!res.ok) throw new Error("Không tải được danh sách phiên chụp");
                 const data = await res.json();
                 if (!data.sessions || data.sessions.length === 0) {
                     tbody.innerHTML = `<tr><td colspan="7" class="text-center text-secondary py-3">Chưa có phiên chụp nào</td></tr>`;
@@ -773,7 +852,7 @@
                                 <button class="btn btn-sm btn-primary" onclick="copyCustomerLink('${shareUrl}', this)" title="Sao chép link gửi cho khách">
                                     <i class="bi bi-clipboard me-1"></i>Copy Link
                                 </button>
-                            ` : `<span class="text-muted small"><em>Không có link</em></span>`}
+                            ` : `<span class="text-muted small"><em>${s.deleted ? 'Tệp đã xóa' : s.share_expired ? 'Link hết hạn' : 'Không có link'}</em></span>`}
                         </td>
                     </tr>`;
                 }).join("");
@@ -819,7 +898,8 @@
         }
 
         async function loadSettings() {
-            const res = await fetch("/api/v1/admin/settings");
+            const res = await adminFetch("/api/v1/admin/settings");
+            if (!res.ok) return;
             const data = await res.json();
             document.getElementById("cfg-price").value = data.price_per_session_vnd || 2000;
             document.getElementById("cfg-shots").value = data.shots || 4;
@@ -838,7 +918,7 @@
                 max_sessions_per_pairing: document.getElementById("cfg-max-sessions").value,
                 guest_retention_hours: document.getElementById("cfg-retention").value
             };
-            const res = await fetch("/api/v1/admin/settings", {
+            const res = await adminFetch("/api/v1/admin/settings", {
                 method: "PATCH",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(updates)
@@ -851,7 +931,8 @@
         }
 
         async function loadAuditLogs() {
-            const res = await fetch("/api/v1/admin/audit-logs");
+            const res = await adminFetch("/api/v1/admin/audit-logs");
+            if (!res.ok) return;
             const data = await res.json();
             const tbody = document.getElementById("audit-table-body");
             if (!data.logs || data.logs.length === 0) {

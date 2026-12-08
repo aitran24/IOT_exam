@@ -1,0 +1,172 @@
+:root {
+    --booth-ink: #103832;
+    --booth-muted: #49645f;
+    --booth-green: #087658;
+    --booth-green-dark: #075e48;
+    --booth-border: #d4e8e0;
+    --booth-tint: #ecf8f2;
+}
+
+.booth-admin {
+    background: #f3f9f6;
+    color: var(--booth-ink);
+    min-height: 100vh;
+}
+
+.booth-editor {
+    max-width: 1080px;
+}
+
+.booth-banner {
+    color: #fff;
+    background: linear-gradient(115deg, #0a493b, #087658 68%, #13734e);
+    border-radius: 1.25rem;
+    padding: clamp(1.25rem, 4vw, 2.5rem);
+    overflow-wrap: anywhere;
+}
+
+.booth-banner p {
+    color: #dbf4ea;
+}
+
+.booth-back {
+    color: var(--booth-green-dark);
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.booth-back:hover {
+    color: var(--booth-ink);
+    text-decoration: underline;
+}
+
+.booth-card {
+    background: #fff;
+    border: 1px solid var(--booth-border);
+    border-radius: 1.125rem;
+    box-shadow: 0 8px 26px rgba(12, 68, 52, .05);
+    padding: clamp(1rem, 3vw, 1.5rem);
+}
+
+.booth-icon {
+    display: inline-grid;
+    place-items: center;
+    flex: 0 0 auto;
+    width: 2.5rem;
+    height: 2.5rem;
+    color: var(--booth-green-dark);
+    background: var(--booth-tint);
+    border-radius: .75rem;
+    font-size: 1.1rem;
+}
+
+.booth-card .form-label {
+    font-size: .9rem;
+    font-weight: 600;
+    color: var(--booth-ink);
+}
+
+.booth-card .form-control,
+.booth-card .input-group-text {
+    border-color: var(--booth-border);
+    border-radius: .65rem;
+}
+
+.booth-card .form-control:focus,
+.booth-card .form-check-input:focus {
+    border-color: var(--booth-green);
+    box-shadow: 0 0 0 .2rem rgba(8, 118, 88, .13);
+}
+
+.booth-card .form-text,
+.booth-muted {
+    color: var(--booth-muted);
+}
+
+.booth-card .form-check-input:checked {
+    background-color: var(--booth-green);
+    border-color: var(--booth-green);
+}
+
+.booth-card .input-group-text {
+    color: var(--booth-green-dark);
+    background: var(--booth-tint);
+    font-weight: 600;
+}
+
+.booth-asset-frame {
+    display: grid;
+    place-items: center;
+    aspect-ratio: 16 / 7;
+    background: var(--booth-tint);
+    border: 1px dashed var(--booth-border);
+    border-radius: .75rem;
+    overflow: hidden;
+}
+
+.booth-asset-frame img {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    object-fit: contain;
+}
+
+#background-preview {
+    object-fit: cover;
+}
+
+.booth-save {
+    border-top: 1px solid var(--booth-border);
+    padding-top: 1rem;
+}
+
+.btn-booth {
+    --bs-btn-color: #fff;
+    --bs-btn-bg: var(--booth-green);
+    --bs-btn-border-color: var(--booth-green);
+    --bs-btn-hover-color: #fff;
+    --bs-btn-hover-bg: var(--booth-green-dark);
+    --bs-btn-hover-border-color: var(--booth-green-dark);
+    --bs-btn-active-color: #fff;
+    --bs-btn-active-bg: var(--booth-green-dark);
+    --bs-btn-active-border-color: var(--booth-green-dark);
+    --bs-btn-focus-shadow-rgb: 8, 118, 88;
+    --bs-btn-disabled-color: #fff;
+    --bs-btn-disabled-bg: var(--booth-green);
+    --bs-btn-disabled-border-color: var(--booth-green);
+    border-radius: .7rem;
+    font-weight: 600;
+}
+
+#pills-devices-tab.active {
+    background: var(--booth-green);
+    box-shadow: 0 4px 12px rgba(8, 118, 88, .2);
+}
+
+.booth-telemetry {
+    background: var(--booth-tint);
+    color: var(--booth-ink);
+    border-radius: .8rem;
+}
+
+.booth-telemetry > div {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: .1rem .75rem;
+    padding: .45rem 0;
+}
+
+.booth-telemetry > div + div {
+    border-top: 1px solid var(--booth-border);
+}
+
+.booth-telemetry dt {
+    color: var(--booth-muted);
+    font-weight: 500;
+}
+
+.booth-telemetry dd {
+    margin: 0;
+    font-weight: 600;
+}

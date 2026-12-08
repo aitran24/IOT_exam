@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, Header, Request, Query, status, Body
 from sqlalchemy.orm import Session
-from app.database import get_db, get_setting_int
+from app.database import default_session_price, get_db, get_setting_int, lock_row
 from app.config import settings
 from app.models import (
     Device, DeviceCommand, PairingCode, Pairing, Wallet, PaymentIntent,
@@ -15,11 +15,11 @@ from app.models import (
 )
 from app.schemas import (
     HeartbeatBody, HeartbeatResponse, DeviceCommandAck,
-    PairingCodeResponse, DeviceVerifyBody, DeviceSessionCreateBody,
+    PairingCodeResponse, DeviceDirectPayBody, DeviceVerifyBody, DeviceSessionCreateBody,
     DeviceSessionCompleteBody, DeviceSessionCancelBody
 )
 from app.security import (
-    gen_ulid, gen_code, hmac_hash, ensure_utc
+    gen_ulid, gen_code, gen_unique_wallet_code, hmac_hash, ensure_utc
 )
 from app.vietqr import build_vietqr_payload
 from app.deps import raise_api_error, get_current_device
@@ -41,7 +41,7 @@ def device_heartbeat(
     device.app_version = req.app_version
     db.commit()
     
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    price = default_session_price(db)
     shots = get_setting_int(db, "shots", settings.DEFAULT_SHOTS)
     first_s = get_setting_int(db, "countdown_first_s", settings.DEFAULT_COUNTDOWN_FIRST_S)
     next_s = get_setting_int(db, "countdown_next_s", settings.DEFAULT_COUNTDOWN_NEXT_S)
@@ -251,7 +251,7 @@ def device_verify_wallet(
     device: Device = Depends(get_current_device),
     db: Session = Depends(get_db)
 ):
-    """User inputs 8-char wallet code on booth screen."""
+    """User inputs 4-char wallet code on booth screen."""
     code = req.wallet_code.strip().upper()
     now = datetime.now(timezone.utc)
     
@@ -273,7 +273,7 @@ def device_verify_wallet(
             details={"locked_until": wallet.locked_until.isoformat().replace("+00:00", "Z")}
         )
         
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    price = default_session_price(db)
     avail = wallet.balance_vnd - wallet.held_vnd
     sessions_avail = avail // price if price > 0 else 0
     
@@ -289,23 +289,14 @@ def device_verify_wallet(
     }
 
 @router.post("/direct-pay", status_code=status.HTTP_201_CREATED)
-async def device_direct_pay(
-    request: Request,
+def device_direct_pay(
+    body: DeviceDirectPayBody | None = Body(None),
     sessions: int = Query(1, ge=1, le=10),
     device: Device = Depends(get_current_device),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    """Direct payment at booth with selectable sessions count (1, 2, 3 sessions)."""
-    sessions_count = sessions
-    try:
-        body = await request.json()
-        if isinstance(body, dict) and "sessions" in body:
-            sessions_count = int(body["sessions"])
-    except Exception:
-        pass
-    sessions_count = max(1, min(10, sessions_count))
-
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    sessions_count = body.sessions if body and "sessions" in body.model_fields_set else sessions
+    price = default_session_price(db)
     total_amount = price * sessions_count
     direct_ttl_min = get_setting_int(db, "direct_pay_ttl_min", settings.DEFAULT_DIRECT_PAY_TTL_MIN)
     now = datetime.now(timezone.utc)
@@ -315,7 +306,7 @@ async def device_direct_pay(
     temp_wallet = Wallet(
         id=gen_ulid("wal_"),
         kind="guest",
-        code=gen_code(8),
+        code=gen_unique_wallet_code(db),
         temporary=True,
         expires_at=expires_at,
         balance_vnd=0,
@@ -335,6 +326,8 @@ async def device_direct_pay(
         ref=ref_code,
         wallet_id=temp_wallet.id,
         device_id=device.id,
+        unit_price_vnd=price,
+        purchased_sessions=sessions_count,
         expected_vnd=total_amount,
         credited_vnd=0,
         status="pending",
@@ -353,6 +346,7 @@ async def device_direct_pay(
         "id": dp_id,
         "sessions": sessions_count,
         "amount_vnd": total_amount,
+        "price_per_session_vnd": price,
         "bank_name": settings.BANK_NAME,
         "bank_bin": settings.BANK_BIN,
         "account_number": settings.ACCOUNT_NUMBER,
@@ -380,7 +374,9 @@ async def poll_direct_pay(
             
         now = datetime.now(timezone.utc)
         if intent.status == "pending" and intent.expires_at and ensure_utc(intent.expires_at) < now:
-            intent.status = "expired"
+            intent = lock_row(db, PaymentIntent, intent.id)
+            if intent.status == "pending":
+                intent.status = "expired"
             db.commit()
             
         if intent.status != "pending" or wait == 0:
@@ -407,13 +403,27 @@ def simulate_direct_pay(
     if not intent:
         raise_api_error(status_code=404, code="not_found", message="Lệnh thanh toán không tồn tại")
 
+    intent = lock_row(db, PaymentIntent, intent.id)
+    if intent.status == "paid":
+        return {"success": True, "status": "paid", "amount_vnd": intent.expected_vnd}
     now = datetime.now(timezone.utc)
-    intent.wallet.balance_vnd += intent.expected_vnd
+    if intent.status != "pending" or ensure_utc(intent.expires_at) <= now:
+        raise_api_error(409, "conflict", "Lệnh thanh toán đã hết hạn")
+    wallet = lock_row(db, Wallet, intent.wallet_id)
+    wallet.balance_vnd += intent.expected_vnd - intent.credited_vnd
     intent.credited_vnd = intent.expected_vnd
     intent.status = "paid"
     intent.paid_at = now
     db.commit()
     return {"success": True, "status": "paid", "amount_vnd": intent.expected_vnd}
+
+def direct_pay_remaining(db: Session, intent: PaymentIntent) -> int:
+    used = db.query(PhotoSession).filter(
+        PhotoSession.direct_payment_id == intent.id,
+        PhotoSession.status.in_(("started", "completed")),
+    ).count()
+    return max(0, intent.purchased_sessions - used)
+
 
 @router.post("/sessions", status_code=status.HTTP_201_CREATED)
 def open_device_session(
@@ -424,7 +434,7 @@ def open_device_session(
     if device.mode == "maintenance":
         raise_api_error(status_code=503, code="maintenance", message="Máy đang ở chế độ bảo trì")
         
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    price = default_session_price(db)
     now = datetime.now(timezone.utc)
     hold_ttl_min = get_setting_int(db, "hold_ttl_min", settings.DEFAULT_HOLD_TTL_MIN)
     hold_expires = now + timedelta(minutes=hold_ttl_min)
@@ -435,6 +445,7 @@ def open_device_session(
     wallet = None
     user_id = None
     pairing_id = None
+    direct_payment_id = None
     remaining_sessions = 1
     
     if src_type == "pairing":
@@ -457,6 +468,7 @@ def open_device_session(
         if remaining <= 0:
             raise_api_error(status_code=409, code="no_sessions_left", message="Đã hết số lượt chụp của phiên ghép máy")
             
+        price = pairing.unit_price_vnd or price
         user_id = pairing.user_id
         pairing_id = pairing.id
         wallet = db.query(Wallet).filter(Wallet.user_id == user_id).first()
@@ -467,23 +479,33 @@ def open_device_session(
         wallet = db.query(Wallet).filter(
             (Wallet.code == code) | (Wallet.id == code)
         ).first()
-        if not wallet:
+        if not wallet or wallet.temporary:
             raise_api_error(status_code=404, code="not_found", message="Mã ví không tồn tại")
         user_id = wallet.user_id
-        avail = wallet.balance_vnd - wallet.held_vnd
-        remaining_sessions = avail // price if price > 0 else 0
         
     elif src_type == "direct_pay":
         dp_id = src.get("id")
-        intent = db.query(PaymentIntent).filter(PaymentIntent.id == dp_id, PaymentIntent.kind == "direct_pay").first()
+        intent = db.query(PaymentIntent).filter(
+            PaymentIntent.id == dp_id,
+            PaymentIntent.kind == "direct_pay",
+            PaymentIntent.device_id == device.id,
+        ).first()
+        if intent:
+            intent = lock_row(db, PaymentIntent, intent.id)
         if not intent or intent.status != "paid":
             raise_api_error(status_code=409, code="pairing_state_invalid", message="Thanh toán trực tiếp chưa hoàn tất")
         wallet = intent.wallet
-        avail = wallet.balance_vnd - wallet.held_vnd
-        remaining_sessions = avail // price if price > 0 else 0
+        price = intent.unit_price_vnd or price
+        direct_payment_id = intent.id
+        if intent.purchased_sessions is not None:
+            remaining_sessions = direct_pay_remaining(db, intent)
+            if not remaining_sessions:
+                raise_api_error(409, "no_sessions_left", "Đã hết số lượt chụp đã mua")
     else:
         raise_api_error(status_code=400, code="invalid_request", message="Source type không hợp lệ")
         
+    if wallet:
+        wallet = lock_row(db, Wallet, wallet.id)
     if not wallet or wallet.status != "active":
         raise_api_error(status_code=423, code="locked", message="Ví không hợp lệ hoặc đang bị khóa")
         
@@ -497,8 +519,10 @@ def open_device_session(
             details={"shortfall_vnd": price - (wallet.balance_vnd - wallet.held_vnd)}
         )
         
+    if src_type == "wallet_code" or (direct_payment_id and intent.purchased_sessions is None):
+        remaining_sessions = (wallet.balance_vnd - wallet.held_vnd) // price
     wallet.held_vnd += price
-    
+
     # Record in ledger
     led = Ledger(
         wallet_id=wallet.id,
@@ -527,6 +551,8 @@ def open_device_session(
         filter=req.filter or "none",
         status="started",
         hold_expires_at=hold_expires,
+        held_price_vnd=price,
+        direct_payment_id=direct_payment_id,
         created_at=now
     )
     db.add(sess)
@@ -639,17 +665,19 @@ def complete_device_session(
     device: Device = Depends(get_current_device),
     db: Session = Depends(get_db)
 ):
-    session = db.query(PhotoSession).filter(
-        PhotoSession.id == session_id,
-        PhotoSession.device_id == device.id
-    ).first()
-    if not session:
+    session = lock_row(db, PhotoSession, session_id)
+    if not session or session.device_id != device.id:
         raise_api_error(status_code=404, code="not_found", message="Phiên chụp không tồn tại")
         
     if session.status == "completed":
         # Already completed
         return {"status": "completed"}
         
+    if session.status != "started" or (
+        session.hold_expires_at is not None and ensure_utc(session.hold_expires_at) <= datetime.now(timezone.utc)
+    ):
+        raise_api_error(409, "conflict", "Phiên chụp không còn hiệu lực")
+
     # Verify required media (strip + 4 shots; video is optional)
     uploaded_media = db.query(Media).filter(Media.session_id == session.id, Media.deleted_at == None).all()
     uploaded_kinds = {m.kind if m.idx is None else f"shot_{m.idx}": m for m in uploaded_media}
@@ -670,8 +698,8 @@ def complete_device_session(
             details={"missing": missing}
         )
         
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
-    wallet = session.wallet
+    price = session.held_price_vnd or default_session_price(db)
+    wallet = lock_row(db, Wallet, session.wallet_id)
     now = datetime.now(timezone.utc)
     
     # ATOMIC DEDUCTION TRANSACTION (Section 6 & 9)
@@ -707,7 +735,7 @@ def complete_device_session(
     session.completed_at = now
     
     # Always generate share_token & share_url so booth screen can display the download QR code
-    retention_hours = get_setting_int(db, "guest_retention_hours", settings.DEFAULT_GUEST_RETENTION_HOURS)
+    retention_hours = min(24, get_setting_int(db, "guest_retention_hours", settings.DEFAULT_GUEST_RETENTION_HOURS))
     share_token = secrets.token_urlsafe(24)
     share_expires = now + timedelta(hours=retention_hours)
     session.share_token = share_token
@@ -727,12 +755,12 @@ def complete_device_session(
                 pairing.finished_at = now
             broadcast_user_event(session.user_id, "pairing.updated", {"id": pairing.id, "status": pairing.status, "remaining_sessions": remaining})
         else:
-            remaining = (wallet.balance_vnd - wallet.held_vnd) // price if price > 0 else 0
-            
+            remaining = (wallet.balance_vnd - wallet.held_vnd) // default_session_price(db)
+
         broadcast_user_event(session.user_id, "library.item_added", {"id": session.id})
         broadcast_user_event(session.user_id, "wallet.updated", {
             "available_vnd": wallet.balance_vnd - wallet.held_vnd,
-            "sessions_available": (wallet.balance_vnd - wallet.held_vnd) // price
+            "sessions_available": (wallet.balance_vnd - wallet.held_vnd) // default_session_price(db)
         })
         db.commit()
         
@@ -751,6 +779,11 @@ def complete_device_session(
         db.commit()
         
         avail = wallet.balance_vnd - wallet.held_vnd
+        intent = db.get(PaymentIntent, session.direct_payment_id) if session.direct_payment_id else None
+        if intent and intent.purchased_sessions is not None:
+            remaining = direct_pay_remaining(db, intent)
+        else:
+            remaining = avail // (price if intent else default_session_price(db))
         return {
             "status": "completed",
             "charged_vnd": price,
@@ -758,7 +791,7 @@ def complete_device_session(
             "share_url": share_url,
             "share_token": share_token,
             "share_expires_at": share_expires.isoformat().replace("+00:00", "Z"),
-            "remaining_sessions": avail // price
+            "remaining_sessions": remaining
         }
 
 @router.post("/sessions/{session_id}/cancel")
@@ -768,22 +801,23 @@ def cancel_device_session(
     device: Device = Depends(get_current_device),
     db: Session = Depends(get_db)
 ):
-    session = db.query(PhotoSession).filter(
-        PhotoSession.id == session_id,
-        PhotoSession.device_id == device.id
-    ).first()
-    if not session:
+    session = lock_row(db, PhotoSession, session_id)
+    if not session or session.device_id != device.id:
         raise_api_error(status_code=404, code="not_found", message="Phiên chụp không tồn tại")
         
     if session.status == "completed":
         raise_api_error(status_code=409, code="pairing_state_invalid", message="Phiên chụp đã hoàn tất, không thể hủy")
         
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
-    wallet = session.wallet
+    if session.status != "started":
+        return {"status": session.status, "released_vnd": 0}
+
+    price = session.held_price_vnd or default_session_price(db)
+    wallet = lock_row(db, Wallet, session.wallet_id)
     now = datetime.now(timezone.utc)
     
-    # Release held amount
+    released = 0
     if wallet.held_vnd >= price:
+        released = price
         wallet.held_vnd -= price
         led = Ledger(
             wallet_id=wallet.id,
@@ -800,7 +834,7 @@ def cancel_device_session(
         
     session.status = "cancelled"
     db.commit()
-    return {"status": "cancelled", "released_vnd": price}
+    return {"status": "cancelled", "released_vnd": released}
 
 @router.get("/sessions")
 def list_open_device_sessions(

@@ -155,3 +155,58 @@ Kết quả kiểm thử kiểm tra:
 6. Quản trị viên 2FA TOTP và chuyển chế độ bảo trì máy.
 7. Ghép máy app, nạp tiền đúng số tiền còn thiếu qua VietQR, cập nhật trạng thái `ready`, và xác thực chữ ký HMAC cho ảnh thư viện.
 8. Background worker tự động giải phóng khoản tiền giữ quá 15 phút.
+
+## Chỉnh giao diện Raspberry Pi từ trang quản trị
+
+Owner mở **Máy photobooth → Chỉnh giao diện Pi**, chọn ảnh PNG/JPEG hoặc đổi nội dung chữ, rồi bấm **Lưu giao diện**. Cấu hình riêng từng máy. Khi backend khởi động, `init_db()` tạo thêm hai bảng `device_display_configs` và `device_display_assets` trên SQLite hoặc PostgreSQL hiện có. Cấu hình mặc định có phiên bản 1 và `updated_at: null`. Lần lưu có thay đổi đầu tiên tạo phiên bản 2. Lưu lại cùng dữ liệu giữ nguyên phiên bản.
+
+Các route có schema trên `/docs`:
+
+- `GET /api/v1/admin/devices/{device_id}/config` đọc giao diện. `PUT` cùng route nhận object `{"display": {...}}`. Các trường `logo` và `background` trong request là ID ảnh hoặc `null`. Hai route yêu cầu owner.
+- `POST /api/v1/admin/assets` yêu cầu owner, nhận multipart với trường `file`. Ảnh tĩnh PNG hoặc JPEG tối đa 5 MiB, mỗi cạnh tối đa 4096 pixel. Server giải mã và mã hóa lại ảnh. SHA-256 và số byte mô tả nội dung đã lưu. Logo và ảnh nền tải qua URL công khai sinh từ `BASE_URL`; đặt biến này thành địa chỉ HTTPS mà Pi truy cập được.
+- `GET /api/v1/device/config` xác định máy từ Bearer token. Response gồm `version`, `updated_at` (UTC), `refresh_interval_seconds` và `display`. Asset trong response là `null` hoặc object gồm `asset_id`, `url`, `content_type`, `bytes`, `sha256`.
+
+Ví dụ lấy cấu hình trên Pi:
+
+```sh
+curl --fail --silent --show-error \
+  -H "Authorization: Bearer $DEVICE_TOKEN" \
+  "${PHOTOBOOTH_BASE_URL%/}/api/v1/device/config"
+```
+
+Pi tích hợp một lần để gọi API khi khởi động và lặp lại theo `refresh_interval_seconds` (30 giây). Tải ảnh về tệp tạm, kiểm tra byte và SHA-256, rồi lưu cả cấu hình lẫn ảnh đã kiểm tra làm bản dùng ngoại tuyến. Khi có phiên bản mới, chuyển sang cấu hình đó ở màn chờ. Nếu tải cấu hình hoặc ảnh lỗi, tiếp tục dùng bản đã lưu; lần đầu có thể dùng giá trị có sẵn trên Pi.
+
+| Trường `display` | Vị trí dùng trên Pi |
+|---|---|
+| `booth_name`, `welcome_text` | Tên máy và lời chào trên màn chờ |
+| `payment_instruction` | Hướng dẫn ở màn VietQR |
+| `download_instruction` | Hướng dẫn ở màn QR nhận ảnh |
+| `footer_text` | Chữ chân ảnh ghép khi render strip |
+| `logo`, `background` | Ảnh từ cache cục bộ. Khi giá trị là `null`, dùng giao diện mặc định của Pi |
+
+### Giá chung cho Pi và app điện thoại
+
+Owner mở **Máy photobooth → Chỉnh giao diện Pi** rồi lưu **Giá mỗi lượt chụp (VND)** một lần. Giá này áp dụng cho tất cả máy, gồm VietQR trực tiếp, nhập mã ví và ghép máy qua app. Giá là số nguyên từ 1 đến 1.000.000.000 VND. Lưu cùng dữ liệu giữ nguyên phiên bản. Phiên bản cấu hình Pi tăng khi giá chung hoặc giao diện thay đổi.
+
+Lần khởi động đầu tiên sau cập nhật, backend lấy giá riêng có cấu hình cập nhật gần nhất làm giá chung nếu có. Nếu chưa có giá riêng, backend giữ giá chung hiện tại. Các giá đã chốt của đơn, phiên ghép và phiên chụp đang tồn tại được giữ. Dữ liệu cũ chưa có giá chốt được điền từ giá chung trước khi chuyển đổi.
+
+Pi đọc `pricing.price_per_session_vnd` từ `GET /api/v1/device/config` để hiển thị giá ở màn chờ. Request tạo VietQR vẫn gửi `{"sessions": 2}` đến `POST /api/v1/device/direct-pay`. Pi hiển thị số tiền và VietQR từ `amount_vnd` và `qr_payload` trong response. Mỗi đơn trực tiếp chốt giá và số lượt lúc tạo. Phiên đang chụp dùng khoản giữ đã lưu cho hoàn tất, hủy hoặc hết hạn.
+
+App điện thoại gọi `GET /api/v1/wallet` bằng access token của người dùng khi mở màn hình ví, khi app trở lại tiền cảnh và sau khi nạp tiền hoặc hoàn tất lượt. Khi màn hình ví đang mở, dùng chế độ chờ thay đổi giá bên dưới. Dùng `price_per_session_vnd`, `sessions_available` và `wallet_code` từ cùng response. Nếu chưa đăng nhập và chỉ cần hiển thị giá, dùng `GET /api/v1/config`. Khi ghép máy, dùng `total_vnd` và `shortfall_vnd` từ API lập kế hoạch để hiển thị giá đã chốt cho lần ghép đó.
+
+### Đồng bộ gần như tức thì
+
+Client tải bản đầu như trước, sau đó giữ một request chờ:
+
+| Client | Request tiếp theo | Giá trị gửi lại từ response đã nhận |
+|---|---|---|
+| Raspberry Pi | `GET /api/v1/device/config?since_version=7&wait=25` | `version` |
+| App điện thoại | `GET /api/v1/wallet?since_price_vnd=3000&wait=25` | `price_per_session_vnd` |
+
+Cả hai tiếp tục dùng Bearer token hiện tại. Server kiểm tra thay đổi mỗi 0,5 giây và trả JSON như trước khi giá trị khác. Hết tối đa 25 giây mà chưa đổi, endpoint trả HTTP 200 với dữ liệu hiện tại. Client mở lại request ngay sau mỗi response và đặt timeout đọc ít nhất 35 giây. Khi lỗi mạng, giữ dữ liệu hiện tại rồi thử lại sau vài giây. App chỉ chạy vòng chờ khi màn hình ví hiển thị, dừng khi chạy nền và gọi lại ví khi trở về tiền cảnh. Vòng chờ ví theo dõi giá; các lần tải số dư sau nạp hoặc chụp vẫn gọi endpoint thường.
+
+Pi chờ ở luồng nền. Khi nhận phiên bản mới, tải đủ ảnh và áp dụng khi về màn chờ. Sau khi tải ảnh lỗi, tiếp tục dùng bản đã áp dụng và thử lại với phiên bản đó. Những client cũ gọi API không kèm tham số vẫn nhận response ngay.
+
+### Nền camera ở màn chờ
+
+Khi `display.background` là `null`, client Pygame cần dùng frame camera trực tiếp làm nền ở màn chờ. Render frame trước rồi vẽ chữ, logo và nút trên cùng. Khi gỡ ảnh nền trên admin, Pi chuyển lại nền camera ở lần áp dụng cấu hình tiếp theo. Việc đọc camera và render màn chờ nằm trong repo app Pi.

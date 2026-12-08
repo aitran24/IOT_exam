@@ -1,3 +1,4 @@
+import hashlib
 import secrets
 import logging
 import re
@@ -14,7 +15,7 @@ from app.schemas import (
     StepUpOTPVerifyBody, StepUpGoogleBody, StepUpResponse, UserBrief
 )
 from app.security import (
-    gen_ulid, gen_code, hmac_hash, encrypt_str, decrypt_str,
+    gen_ulid, gen_code, gen_unique_wallet_code, hmac_hash, encrypt_str, decrypt_str,
     create_access_token, create_step_up_token, mask_phone, mask_email,
     ensure_utc
 )
@@ -180,11 +181,11 @@ def verify_otp(
         )
         db.add(new_identity)
         
-        # Khởi tạo ví cho người dùng (mã 8 ký tự)
+        # Khởi tạo ví cho người dùng (mã 4 ký tự)
         wallet = Wallet(
             id=gen_ulid("wal_"),
             kind="user",
-            code=gen_code(8),
+            code=gen_unique_wallet_code(db),
             user_id=user.id,
             temporary=False,
             balance_vnd=0,
@@ -285,7 +286,7 @@ def auth_google(
         wallet = Wallet(
             id=gen_ulid("wal_"),
             kind="user",
-            code=gen_code(8),
+            code=gen_unique_wallet_code(db),
             user_id=user.id,
             balance_vnd=0,
             held_vnd=0,

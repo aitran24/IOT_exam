@@ -3,8 +3,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from sqlalchemy.orm import Session
-from app.database import SessionLocal, get_setting_int
-from app.config import settings
+from app.database import SessionLocal, default_session_price, lock_row
 from app.models import (
     Session as PhotoSession, Media, Wallet, Ledger,
     PairingCode, Pairing, PaymentIntent, User, UserIdentity
@@ -17,7 +16,7 @@ async def run_cleanup_cycle():
     """Execute one periodic cleanup iteration."""
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
-        price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+        legacy_price = default_session_price(db)
         
         # 1. Release expired holds (Section 6 & 9)
         expired_holds = db.query(PhotoSession).filter(
@@ -26,8 +25,12 @@ async def run_cleanup_cycle():
             PhotoSession.hold_expires_at < now
         ).all()
         
-        for sess in expired_holds:
-            wallet = sess.wallet
+        for candidate in expired_holds:
+            sess = lock_row(db, PhotoSession, candidate.id)
+            if not sess or sess.status != "started":
+                continue
+            price = sess.held_price_vnd or legacy_price
+            wallet = lock_row(db, Wallet, sess.wallet_id)
             if wallet and wallet.held_vnd >= price:
                 wallet.held_vnd -= price
                 led = Ledger(
@@ -43,10 +46,12 @@ async def run_cleanup_cycle():
                 )
                 db.add(led)
             sess.status = "expired"
+            db.commit()
             logger.info(f"[Worker] Released expired hold for session {sess.id}")
             
         # 2. Cleanup expired guest media (> 24 hours per Section 15.4)
         expired_guest_sessions = db.query(PhotoSession).filter(
+            PhotoSession.user_id.is_(None),
             PhotoSession.share_token != None,
             PhotoSession.share_expires_at != None,
             PhotoSession.share_expires_at < now,

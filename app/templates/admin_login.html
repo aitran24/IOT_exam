@@ -72,10 +72,13 @@
             <div class="d-inline-flex p-3 rounded-circle bg-primary bg-opacity-10 text-primary mb-3">
                 <i class="bi bi-shield-lock-fill fs-2"></i>
             </div>
-            <h4 class="fw-bold text-dark">Cổng Quản Trị Photobooth</h4>
-            <p class="text-muted small">Xác thực 2 yếu tố (Mật khẩu + mã TOTP 2FA)</p>
+            <h4 class="fw-bold text-dark">Admin</h4>
+            <!-- <p class="text-muted small">Xác thực 2 yếu tố (Mật khẩu + mã TOTP 2FA)</p> -->
         </div>
 
+        <div id="session-expired-alert" class="alert alert-warning py-2 small" style="display: none;">
+            <i class="bi bi-clock-history me-1"></i>Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.
+        </div>
         <div id="error-alert" class="alert alert-danger py-2 small" style="display: none;"></div>
 
         <form id="admin-login-form" onsubmit="handleLogin(event)">
@@ -96,7 +99,7 @@
             </div>
 
             <div class="mb-4">
-                <label class="form-label small text-muted fw-medium">Mã TOTP 2FA (6 chữ số từ Google Authenticator)</label>
+                <label class="form-label small text-muted fw-medium">Mã TOTP 2FA</label>
                 <div class="input-group">
                     <span class="input-group-text"><i class="bi bi-clock"></i></span>
                     <input type="text" id="totp_code" class="form-control text-center font-monospace fs-5" placeholder="123456" maxlength="6" required>
@@ -114,6 +117,15 @@
     </div>
 
     <script>
+        document.addEventListener("DOMContentLoaded", () => {
+            const params = new URLSearchParams(window.location.search);
+            if (params.get("expired") === "1") {
+                sessionStorage.clear();
+                const expBox = document.getElementById("session-expired-alert");
+                if (expBox) expBox.style.display = "block";
+            }
+        });
+
         async function handleLogin(e) {
             e.preventDefault();
             const errBox = document.getElementById("error-alert");

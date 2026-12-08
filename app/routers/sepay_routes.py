@@ -4,11 +4,12 @@ from datetime import datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, Header, Request, status
 from sqlalchemy.orm import Session
-from app.database import get_db, get_setting_int
+from app.database import default_session_price, get_db, lock_row
 from app.config import settings
 from app.models import Payment, PaymentIntent, Wallet, Ledger, Pairing
 from app.schemas import SePayWebhookPayload
 from app.deps import raise_api_error
+from app.security import ensure_utc
 from app.routers.event_routes import broadcast_user_event
 
 router = APIRouter(prefix="/api/v1/webhooks", tags=["SePay Webhook"])
@@ -56,6 +57,8 @@ async def sepay_webhook(
         return {"success": True, "message": "Already processed"}
         
     amount = payload.transferAmount
+    if amount <= 0:
+        raise_api_error(400, "invalid_request", "Số tiền chuyển vào phải lớn hơn 0")
     now = datetime.now(timezone.utc)
     
     # 4. Extract code
@@ -145,8 +148,8 @@ async def sepay_webhook(
             
             # Check if linked to pairing in awaiting_payment
             if intent.user_id:
-                price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
                 avail = wallet.balance_vnd - wallet.held_vnd
+                current_price = default_session_price(db)
                 
                 pairing = db.query(Pairing).filter(
                     Pairing.user_id == intent.user_id,
@@ -154,7 +157,8 @@ async def sepay_webhook(
                     Pairing.status == "awaiting_payment"
                 ).first()
                 if pairing:
-                    needed = (pairing.planned_sessions or 1) * price
+                    pairing_price = pairing.unit_price_vnd or current_price
+                    needed = (pairing.planned_sessions or 1) * pairing_price
                     if avail >= needed:
                         pairing.status = "ready"
                         broadcast_user_event(intent.user_id, "pairing.updated", {
@@ -171,7 +175,7 @@ async def sepay_webhook(
                 
                 broadcast_user_event(intent.user_id, "wallet.updated", {
                     "available_vnd": avail,
-                    "sessions_available": avail // price
+                    "sessions_available": avail // current_price if current_price > 0 else 0
                 })
                 
             db.commit()
@@ -184,12 +188,19 @@ async def sepay_webhook(
             PaymentIntent.kind == "direct_pay"
         ).first()
         if intent:
-            wallet = intent.wallet
+            intent = lock_row(db, PaymentIntent, intent.id)
+        if intent and (
+            intent.status == "paid" or (intent.status == "pending" and ensure_utc(intent.expires_at) > now)
+        ):
+            if db.query(Payment).filter(Payment.provider_tx_id == tx_id_str).first():
+                return {"success": True, "message": "Already processed"}
+            wallet = lock_row(db, Wallet, intent.wallet_id)
             wallet.balance_vnd += amount
             intent.credited_vnd += amount
-            intent.status = "paid"
-            intent.paid_at = now
-            
+            if intent.status != "paid" and intent.credited_vnd >= intent.expected_vnd:
+                intent.status = "paid"
+                intent.paid_at = now
+
             pay_rec = Payment(
                 provider="sepay",
                 provider_tx_id=tx_id_str,

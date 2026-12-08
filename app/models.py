@@ -97,7 +97,7 @@ class Wallet(Base):
     
     id = Column(String, primary_key=True) # wal_ + ULID
     kind = Column(String, nullable=False) # guest | user
-    code = Column(String, unique=True, nullable=True) # 8 chars, guest only
+    code = Column(String, unique=True, nullable=True) # 4 chars wallet code
     user_id = Column(String, ForeignKey("users.id", ondelete="SET NULL"), unique=True, nullable=True)
     temporary = Column(Boolean, nullable=False, default=False)
     expires_at = Column(DateTime(timezone=True), nullable=True)
@@ -127,6 +127,8 @@ class PaymentIntent(Base):
     wallet_id = Column(String, ForeignKey("wallets.id"), nullable=False)
     user_id = Column(String, nullable=True)
     device_id = Column(String, nullable=True)
+    unit_price_vnd = Column(BigInteger, nullable=True)
+    purchased_sessions = Column(Integer, nullable=True)
     expected_vnd = Column(BigInteger, nullable=False)
     credited_vnd = Column(BigInteger, nullable=False, default=0)
     status = Column(String, nullable=False, default="pending") # pending | partial | paid | expired | cancelled
@@ -214,6 +216,7 @@ class Pairing(Base):
     code_id = Column(String, ForeignKey("pairing_codes.id"), nullable=True)
     status = Column(String, nullable=False, default="claimed") # claimed | awaiting_payment | ready | in_use | finished | cancelled | expired
     planned_sessions = Column(Integer, nullable=True)
+    unit_price_vnd = Column(BigInteger, nullable=True)
     completed_sessions = Column(Integer, nullable=False, default=0)
     topup_id = Column(String, ForeignKey("payment_intents.id"), nullable=True)
     expires_at = Column(DateTime(timezone=True), nullable=False)
@@ -240,6 +243,8 @@ class Session(Base):
     color_filter = Column(String, nullable=True)
     shots = Column(Integer, nullable=True)
     status = Column(String, nullable=False, default="started") # started | completed | cancelled | failed | expired
+    held_price_vnd = Column(BigInteger, nullable=True)
+    direct_payment_id = Column(String, ForeignKey("payment_intents.id"), nullable=True)
     hold_expires_at = Column(DateTime(timezone=True), nullable=True)
     share_token = Column(String, unique=True, nullable=True) # guest download token
     share_expires_at = Column(DateTime(timezone=True), nullable=True)
@@ -321,3 +326,26 @@ class IdempotencyRecord(Base):
     response_json = Column(JSON, nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
     expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class DeviceDisplayConfig(Base):
+    __tablename__ = "device_display_configs"
+
+    device_id = Column(String, ForeignKey("devices.id", ondelete="CASCADE"), primary_key=True)
+    version = Column(Integer, nullable=False, default=1)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    display = Column(JSON, nullable=False)
+    price_per_session_vnd = Column(BigInteger, nullable=True)
+
+    __mapper_args__ = {
+        "version_id_col": version,
+        "version_id_generator": lambda current: 2 if current is None else current + 1,
+    }
+
+
+class DeviceDisplayAsset(Base):
+    __tablename__ = "device_display_assets"
+
+    id = Column(String(64), primary_key=True)
+    content_type = Column(String, nullable=False)
+    content = Column(LargeBinary, nullable=False)

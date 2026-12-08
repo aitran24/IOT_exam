@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Request, Query, status
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
-from app.database import get_db, get_setting_int
+from app.database import default_session_price, get_db
 from app.config import settings
 from app.models import Session as PhotoSession, Media, Wallet
 from app.security import sign_media_url, ensure_utc, to_utc_iso, to_vn_str, gen_code
@@ -45,6 +45,8 @@ def get_shared_session_json(
     media_items = []
     now_ts = int(time.time())
     exp_ts = now_ts + (15 * 60)
+    if session.share_expires_at:
+        exp_ts = min(exp_ts, int(ensure_utc(session.share_expires_at).timestamp()))
     for m in media_list:
         sig = sign_media_url(m.id, exp_ts)
         url = f"{settings.MEDIA_BASE_URL}/media/m/{m.id}?exp={exp_ts}&sig={sig}"
@@ -92,7 +94,9 @@ def render_guest_share_page(
     media_list = db.query(Media).filter(Media.session_id == session.id, Media.deleted_at == None).all()
     
     now_ts = int(time.time())
-    exp_ts = now_ts + (30 * 60) # 30 mins signed URL
+    exp_ts = now_ts + (30 * 60)
+    if session.share_expires_at:
+        exp_ts = min(exp_ts, int(ensure_utc(session.share_expires_at).timestamp()))
     
     strip_media = None
     shots = []
@@ -144,7 +148,7 @@ def get_guest_wallet(
     if not wallet:
         raise_api_error(status_code=404, code="not_found", message="Mã ví không tồn tại")
         
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    price = default_session_price(db)
     avail = wallet.balance_vnd - wallet.held_vnd
     
     # Check if there is any completed photo session for this wallet
@@ -182,7 +186,7 @@ def render_guest_portal(
     request: Request,
     db: Session = Depends(get_db)
 ):
-    price = get_setting_int(db, "price_per_session_vnd", settings.DEFAULT_PRICE_PER_SESSION_VND)
+    price = default_session_price(db)
     return render_template(request, "guest_wallet.html", {
         "price_per_session": price,
         "bank_name": settings.BANK_NAME,

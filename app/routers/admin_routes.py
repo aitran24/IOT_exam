@@ -11,7 +11,10 @@ from fastapi.responses import HTMLResponse, StreamingResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.orm import Session
 from sqlalchemy import func, desc
-from app.database import get_db, get_setting_int, get_setting_str
+from app.database import (
+    MAX_SESSION_PRICE_VND, SESSION_PRICE_KEY, SESSION_PRICE_REVISION_KEY,
+    get_db, get_setting_int, get_setting_str, lock_session_price, update_session_price,
+)
 from app.config import settings
 from app.models import (
     Admin, AuditLog, Device, DeviceCommand, User, Wallet, Payment,
@@ -219,10 +222,18 @@ def get_admin_stats(
 # ----------------- CSV EXPORT -----------------
 @router.get("/api/v1/admin/export/csv")
 def export_financial_csv(
-    current_admin: Admin = Depends(require_admin_owner),
+    request: Request,
     db: Session = Depends(get_db)
 ):
     """Owner exports financial ledger to CSV."""
+    current_admin = get_admin_from_request(request, db)
+    if not current_admin:
+        accept = request.headers.get("accept", "")
+        if "text/html" in accept and not request.headers.get("authorization"):
+            return redirect_to_admin_login(expired=bool(request.cookies.get("admin_session")))
+        raise_api_error(status_code=401, code="unauthorized", message="Phiên đăng nhập quản trị không hợp lệ hoặc đã hết hạn")
+    if current_admin.role != "owner":
+        raise_api_error(status_code=403, code="forbidden", message="Chỉ owner mới có quyền thực hiện thao tác này")
     rows = db.query(Ledger).order_by(Ledger.id.desc()).limit(2000).all()
     output = io.StringIO()
     writer = csv.writer(output)
@@ -265,7 +276,7 @@ def list_admin_devices(
             "camera_ok": d.camera_ok,
             "app_version": d.app_version
         })
-    return {"devices": res}
+    return {"devices": res, "can_edit_display": current_admin.role == "owner"}
 
 @router.post("/api/v1/admin/devices/{device_id}/mode")
 def set_device_mode(
@@ -313,7 +324,7 @@ def get_all_settings(
     db: Session = Depends(get_db)
 ):
     settings_rows = db.query(Setting).all()
-    return {s.key: s.value for s in settings_rows}
+    return {s.key: s.value for s in settings_rows if s.key != SESSION_PRICE_REVISION_KEY}
 
 @router.patch("/api/v1/admin/settings")
 def update_settings(
@@ -321,7 +332,16 @@ def update_settings(
     current_admin: Admin = Depends(require_admin_owner),
     db: Session = Depends(get_db)
 ):
+    if SESSION_PRICE_REVISION_KEY in updates:
+        raise_api_error(422, "invalid_data", "Không thể sửa phiên bản giá trực tiếp")
+    if SESSION_PRICE_KEY in updates:
+        price = str(updates[SESSION_PRICE_KEY]).strip()
+        if not price.isascii() or not price.isdecimal() or len(price) > 10 or not 1 <= int(price) <= MAX_SESSION_PRICE_VND:
+            raise_api_error(422, "invalid_data", "Giá mỗi lượt phải là số nguyên VND dương hợp lệ")
+        update_session_price(db, lock_session_price(db), int(price))
     for k, v in updates.items():
+        if k == SESSION_PRICE_KEY:
+            continue
         rec = db.query(Setting).filter(Setting.key == k).first()
         if rec:
             rec.value = str(v)
@@ -565,10 +585,14 @@ def list_admin_sessions(
 ):
     sessions = db.query(PhotoSession).order_by(PhotoSession.created_at.desc()).limit(limit).all()
     items = []
+    now = datetime.now(timezone.utc)
     for s in sessions:
         media_cnt = db.query(Media).filter(Media.session_id == s.id, Media.deleted_at == None).count()
         bytes_total = db.query(func.coalesce(func.sum(Media.bytes), 0)).filter(Media.session_id == s.id, Media.deleted_at == None).scalar() or 0
-        share_url = f"{settings.BASE_URL}/d/{s.share_token}" if s.share_token else None
+        share_expired = bool(s.share_expires_at and ensure_utc(s.share_expires_at) <= now)
+        share_url = None
+        if s.share_token and not share_expired and not s.deleted_at and media_cnt:
+            share_url = f"{settings.BASE_URL}/d/{s.share_token}"
         
         user_name = s.user.display_name if s.user else None
         user_email = None
@@ -601,6 +625,7 @@ def list_admin_sessions(
             "deleted": bool(s.deleted_at),
             "share_token": s.share_token,
             "share_url": share_url,
+            "share_expired": share_expired,
             "share_expires_at": to_utc_iso(s.share_expires_at) if s.share_expires_at else None
         })
     return {"sessions": items}
@@ -675,12 +700,18 @@ def extend_admin_session_link(
     if not session:
         raise_api_error(status_code=404, code="not_found", message="Phiên chụp không tồn tại")
         
+    if session.user_id is None:
+        raise_api_error(409, "conflict", "Link ảnh khách hết hạn tối đa sau 24 giờ")
+    if session.deleted_at or session.status != "completed" or not db.query(Media.id).filter(
+        Media.session_id == session.id, Media.deleted_at.is_(None)
+    ).first():
+        raise_api_error(409, "conflict", "Phiên này không có ảnh để chia sẻ")
+
     now = datetime.now(timezone.utc)
     if not session.share_token:
         session.share_token = secrets.token_urlsafe(24)
         
     session.share_expires_at = now + timedelta(hours=24)
-    session.deleted_at = None
     db.commit()
     
     log_audit(
@@ -719,19 +750,49 @@ def list_audit_logs(
         })
     return {"logs": items}
 
-# ----------------- HTML PAGES -----------------
+# ----------------- HTML PAGES & SESSION HELPERS -----------------
+def get_admin_from_request(request: Request, db: Session) -> Optional[Admin]:
+    """Extract and validate Admin from Bearer header or admin_session cookie; returns None if missing/expired/invalid."""
+    token = None
+    auth = request.headers.get("authorization")
+    if auth and auth.startswith("Bearer "):
+        token = auth.split(" ", 1)[1].strip()
+    elif "admin_session" in request.cookies:
+        token = request.cookies.get("admin_session")
+    if not token:
+        return None
+    try:
+        import jwt
+        payload = jwt.decode(
+            token,
+            settings.JWT_SECRET,
+            algorithms=[settings.JWT_ALGORITHM],
+            audience="photobooth_admin"
+        )
+    except Exception:
+        return None
+    admin_id = payload.get("sub")
+    if admin_id is None:
+        return None
+    try:
+        admin_id_val = int(admin_id)
+    except (ValueError, TypeError):
+        admin_id_val = admin_id
+    return db.query(Admin).filter(Admin.id == admin_id_val).first()
+
+def redirect_to_admin_login(expired: bool = False) -> RedirectResponse:
+    url = "/admin/login?expired=1" if expired else "/admin/login"
+    resp = RedirectResponse(url, status_code=303)
+    resp.delete_cookie("admin_session")
+    return resp
+
 @router.get("/admin/login", response_class=HTMLResponse)
 def admin_login_page(request: Request):
     return render_template(request, "admin_login.html")
 
 @router.get("/admin", response_class=HTMLResponse)
-def admin_dashboard_page(request: Request):
-    token = request.cookies.get("admin_session")
-    if not token:
-        return RedirectResponse("/admin/login", status_code=303)
-    try:
-        import jwt
-        jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM], audience="photobooth_admin")
-    except Exception:
-        return RedirectResponse("/admin/login", status_code=303)
+def admin_dashboard_page(request: Request, db: Session = Depends(get_db)):
+    admin = get_admin_from_request(request, db)
+    if not admin:
+        return redirect_to_admin_login(expired=bool(request.cookies.get("admin_session")))
     return render_template(request, "admin_dash.html")
